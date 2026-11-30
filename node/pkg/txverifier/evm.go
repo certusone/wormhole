@@ -417,7 +417,8 @@ func (tv *TransferVerifier[ethClient, Connector]) updateReceiptDetails(
 		var (
 			queryAddr   = transfer.TokenAddress
 			originChain vaa.ChainID
-			originAddr  vaa.Address
+			// NOTE: origin addresses may in some cases be the zero address (ALGO native asset)
+			originAddr vaa.Address
 		)
 		// Handle and return early for native assets.
 		if !isWrapped {
@@ -454,12 +455,6 @@ func (tv *TransferVerifier[ethClient, Connector]) updateReceiptDetails(
 			return decimalErr
 		}
 		normalized := normalize(transfer.Amount, decimals)
-
-		// This shouldn't happen and likely indicates a programming error.
-		if Cmp(originAddr, ZERO_ADDRESS) == 0 {
-			tv.logger.Error("origin addr is zero")
-			return ErrCouldNotGetNativeDetails
-		}
 
 		if originChain == vaa.ChainIDUnset {
 			tv.logger.Error("origin chain is zero")

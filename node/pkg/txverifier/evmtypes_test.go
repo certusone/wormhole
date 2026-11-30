@@ -477,19 +477,6 @@ func TestValidateLogMessagePublished(t *testing.T) {
 				},
 			},
 		},
-		"invalid: zero-value for OriginAddress": {
-			logMessagePublished: LogMessagePublished{
-				EventEmitter: coreBridgeAddr,
-				MsgSender:    tokenBridgeAddr,
-				TransferDetails: &TransferDetails{
-					PayloadType: TransferTokens,
-					TokenChain:  NATIVE_CHAIN_ID,
-					// OriginAddress:   usdcAddr,
-					TargetAddress: eoaAddrVAA,
-					Amount:        big.NewInt(7),
-				},
-			},
-		},
 		"invalid: zero-value for TargetAddress": {
 			logMessagePublished: LogMessagePublished{
 				EventEmitter: coreBridgeAddr,
@@ -581,6 +568,19 @@ func TestValidateLogMessagePublished(t *testing.T) {
 					PayloadType:   TransferTokensWithPayload,
 					TokenChain:    NATIVE_CHAIN_ID,
 					OriginAddress: eoaAddrVAA,
+					TargetAddress: eoaAddrVAA,
+					Amount:        big.NewInt(7),
+				},
+			},
+		},
+		"valid: zero-value for OriginAddress (native ALGO on Algorand)": {
+			input: LogMessagePublished{
+				EventEmitter: coreBridgeAddr,
+				MsgSender:    tokenBridgeAddr,
+				TransferDetails: &TransferDetails{
+					PayloadType:   TransferTokens,
+					TokenChain:    vaa.ChainIDAlgorand,
+					OriginAddress: ZERO_ADDRESS_VAA, // native ALGO is asset ID 0
 					TargetAddress: eoaAddrVAA,
 					Amount:        big.NewInt(7),
 				},

@@ -909,20 +909,10 @@ func (tv *TransferVerifier[ethClient, Connector]) nativeContract(
 		return ZERO_ADDRESS_VAA, errors.New(msg)
 	}
 
+	// NOTE: origin addresses may in some cases be the zero address (ALGO native asset)
 	originAddr, convertErr := vaa.BytesToAddress(result)
 	if convertErr != nil {
 		return ZERO_ADDRESS_VAA, convertErr
-	}
-
-	// The origin address may reference a contract on a chain with 32-byte addresses,
-	// so the zero check must cover the full word, not only the low 20 bytes.
-	if Cmp(originAddr, ZERO_ADDRESS_VAA) == 0 {
-		msg := "nativeContract() returned the zero address"
-		tv.logger.Warn(msg,
-			zap.Int("len", len(result)),
-			zap.String("result", fmt.Sprintf("%x", result)))
-
-		return ZERO_ADDRESS_VAA, errors.New(msg)
 	}
 
 	// Insert into cache.
@@ -1035,6 +1025,9 @@ func (i InvalidLogError) Error() string {
 // validate() ensures a TransferLog is well-formed. This means that its fields
 // are not nil and in most cases are not equal to the zero-value for the
 // field's type.
+//
+// NOTE: origin addresses may in some cases be the zero address (the native ALGO
+// asset on Algorand is asset ID 0), so a zero origin address is not rejected here.
 func validate[L TransferLog](tLog TransferLog) error {
 
 	// Generic validation for all TransferLogs
@@ -1052,10 +1045,6 @@ func validate[L TransferLog](tLog TransferLog) error {
 
 	if tLog.TransferAmount().Sign() == -1 {
 		return &InvalidLogError{Msg: "transfer amount is negative"}
-	}
-
-	if Cmp(tLog.OriginAddress(), ZERO_ADDRESS_VAA) == 0 {
-		return &InvalidLogError{Msg: "originAddress is the zero address"}
 	}
 
 	switch log := tLog.(type) {
