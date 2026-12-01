@@ -13,8 +13,11 @@ package txverifier
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -54,13 +57,22 @@ type mockConnections struct {
 }
 
 // Stub struct, only exist to implement the interfaces
-type mockClient struct{}
+type mockClient struct {
+	// errorOn, when set, makes CallContract return the mapped error instead of the
+	// default result for calls targeting the given contract address.
+	errorOn map[common.Address]error
+}
 
 // TODO add a helper method to actually populate the results of the mocked method
 // TODO this should maybe be mocked differently. CallContract is used for both 'get decimals' and 'unwrap'.
 // Depending on how much mocking we want to do, this might need edits. On the other hand, we don't really need to
 // test geth's functions and this functionality is better handled by integration testing anyway
 func (m *mockClient) CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	if msg.To != nil {
+		if err, exists := m.errorOn[*msg.To]; exists {
+			return nil, err
+		}
+	}
 	// this is used by the calling code only to get decimal values
 	// always return 8
 	return common.LeftPadBytes([]byte{0x08}, 32), nil
@@ -79,7 +91,7 @@ func (c *mockConnector) ParseLogMessagePublished(log types.Log) (*ethabi.AbiLogM
 		payload = log.Data[payloadOffset:]
 	} else {
 		// Fallback to the default USDC payload for backwards compatibility
-		payload = transferTokensPayload(big.NewInt(1), usdcAddrVAA)
+		payload = transferTokensPayload(big.NewInt(1), usdcAddrVAA, vaa.ChainIDEthereum, vaa.ChainIDEthereum)
 	}
 
 	return &ethabi.AbiLogMessagePublished{
@@ -105,10 +117,15 @@ func setup() *mockConnections {
 			TokenBridgeAddr:   tokenBridgeAddr,
 			WrappedNativeAddr: nativeAddrGeth,
 		},
-		chainIds:     &chainIds{evmChainId: 1, wormholeChainId: vaa.ChainIDEthereum},
-		evmConnector: &mockConnector{},
-		client:       &mockClient{},
-		logger:       *logger,
+		chainIds:            &chainIds{evmChainId: 1, wormholeChainId: vaa.ChainIDEthereum},
+		evmConnector:        &mockConnector{},
+		client:              &mockClient{},
+		evaluations:         NewEvaluationsLockedMap(),
+		isWrappedCache:      NewLockedMap[string, bool](),
+		chainIdCache:        NewLockedMap[string, vaa.ChainID](),
+		nativeContractCache: NewLockedMap[string, vaa.Address](),
+		decimalsCache:       NewLockedMap[common.Address, uint8](),
+		logger:              *logger,
 	}
 	ctx, ctxCancel := context.WithCancel(context.Background()) // #nosec G118 -- Cancel is owned by the test via mocks.ctxCancel().
 
@@ -183,6 +200,423 @@ var (
 	// 	Logs: []*types.Log{logMessagedPublishedLog},
 	// }
 )
+
+func TestUpdateLastBlockNumber(t *testing.T) {
+	tv := &TransferVerifier[*mockClient, *mockConnector]{}
+
+	assert.EqualValues(t, uint64(0), tv.lastBlockNumber.Load(), "a new verifier should start at block 0")
+
+	tv.updateLastBlockNumber(10)
+	assert.EqualValues(t, uint64(10), tv.lastBlockNumber.Load(), "a higher block number should be recorded")
+
+	tv.updateLastBlockNumber(5)
+	assert.EqualValues(t, uint64(10), tv.lastBlockNumber.Load(), "a lower block number must not regress the value")
+
+	tv.updateLastBlockNumber(10)
+	assert.EqualValues(t, uint64(10), tv.lastBlockNumber.Load(), "an equal block number must not change the value")
+
+	tv.updateLastBlockNumber(20)
+	assert.EqualValues(t, uint64(20), tv.lastBlockNumber.Load(), "a higher block number should be recorded")
+}
+
+// TestUpdateLastBlockNumberConcurrent verifies the postcondition that makes the CAS
+// loop correct: once every concurrent caller has returned, the field equals the maximum
+// height anyone attempted. It can never exceed that maximum (only attempted heights are
+// ever stored) and never miss it (each caller retries until it wins or is superseded).
+// The result is deterministic despite the racy execution; its value is running under -race.
+func TestUpdateLastBlockNumberConcurrent(t *testing.T) {
+	const goroutines = 8
+	const iterations = 500
+
+	// Deterministic mixed heights per goroutine and iteration, including decreases.
+	height := func(g, i int) uint64 {
+		return uint64((g*131 + i*17) % 1000) //nolint:gosec // G115: Simply generates deterministic heights for testing.
+	}
+
+	var maxAttempted uint64
+	for g := 0; g < goroutines; g++ {
+		for i := 0; i < iterations; i++ {
+			if h := height(g, i); h > maxAttempted {
+				maxAttempted = h
+			}
+		}
+	}
+
+	tv := &TransferVerifier[*mockClient, *mockConnector]{}
+
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				tv.updateLastBlockNumber(height(g, i))
+			}
+		}()
+	}
+	wg.Wait()
+
+	assert.EqualValues(t, maxAttempted, tv.lastBlockNumber.Load(),
+		"after concurrent updates, the field must equal the maximum attempted height")
+}
+
+// TestFilterRelevant verifies that deposits and transfers that are not relevant to the
+// token bridge are removed before enrichment.
+func TestFilterRelevant(t *testing.T) {
+	mocks := setup()
+	defer mocks.ctxCancel()
+	tv := mocks.transferVerifier
+
+	otherToken := common.HexToAddress("0xdeadbeef")
+	deposits := []*NativeDeposit{
+		// Relevant: WETH deposit into the token bridge.
+		{TokenAddress: nativeAddrGeth, TokenChain: vaa.ChainIDEthereum, Receiver: tokenBridgeAddr, Amount: big.NewInt(1)},
+		// Irrelevant: same emitter, but the receiver is not the token bridge.
+		{TokenAddress: nativeAddrGeth, TokenChain: vaa.ChainIDEthereum, Receiver: eoaAddrGeth, Amount: big.NewInt(1)},
+	}
+	transfers := []*ERC20Transfer{
+		// Relevant: transfer to the token bridge.
+		{TokenAddress: usdcAddrGeth, From: eoaAddrGeth, To: tokenBridgeAddr, Amount: big.NewInt(1)},
+		// Irrelevant: transfer between third parties, not sent to the token bridge.
+		{TokenAddress: otherToken, From: eoaAddrGeth, To: eoaAddrGeth, Amount: big.NewInt(1)},
+		// Irrelevant: sent to the token bridge, but the token is not referenced by any message publication.
+		{TokenAddress: otherToken, From: eoaAddrGeth, To: tokenBridgeAddr, Amount: big.NewInt(1)},
+	}
+	msgs := []*LogMessagePublished{{
+		EventEmitter:    coreBridgeAddr,
+		MsgSender:       tokenBridgeAddr,
+		Sequence:        1,
+		TransferDetails: &TransferDetails{PayloadType: TransferTokens, OriginAddress: usdcAddrVAA, Amount: big.NewInt(1)},
+	}}
+	receipt := &TransferReceipt{Deposits: &deposits, Transfers: &transfers, MessagePublications: &msgs}
+
+	require.NoError(t, tv.filterRelevant(receipt))
+
+	assert.Len(t, *receipt.Deposits, 1, "only the deposit into the token bridge should remain")
+	assert.Equal(t, tokenBridgeAddr, (*receipt.Deposits)[0].Receiver)
+	assert.Len(t, *receipt.Transfers, 1, "only the transfer to the token bridge for a published token should remain")
+	assert.Equal(t, usdcAddrGeth, (*receipt.Transfers)[0].TokenAddress)
+}
+
+// TestFilterRelevantDropsDecimalsErrors verifies that a getDecimals() failure causes the transfer
+// to be dropped. RPC failures are deliberately treated the same as token reverts.
+func TestFilterRelevantDropsDecimalsErrors(t *testing.T) {
+	mocks := setup()
+	defer mocks.ctxCancel()
+	tv := mocks.transferVerifier
+	rpcErr := errors.New("rpc failure injected by test")
+	tv.client = &mockClient{errorOn: map[common.Address]error{usdcAddrGeth: rpcErr}}
+	tv.isWrappedCache.Set(usdcAddrGeth.Hex(), false)
+
+	transfers := []*ERC20Transfer{
+		{TokenAddress: usdcAddrGeth, From: eoaAddrGeth, To: tokenBridgeAddr, Amount: big.NewInt(1)},
+	}
+	deposits := []*NativeDeposit{}
+	msgs := []*LogMessagePublished{{
+		EventEmitter:    coreBridgeAddr,
+		MsgSender:       tokenBridgeAddr,
+		Sequence:        1,
+		TransferDetails: &TransferDetails{PayloadType: TransferTokens, OriginAddress: usdcAddrVAA, Amount: big.NewInt(1)},
+	}}
+	receipt := &TransferReceipt{Deposits: &deposits, Transfers: &transfers, MessagePublications: &msgs}
+
+	require.NoError(t, tv.filterRelevant(receipt))
+	assert.Empty(t, *receipt.Transfers, "the transfer should be dropped when decimals() cannot be queried")
+}
+
+// TestUpdateReceiptDetailsIgnoresIrrelevantTokenErrors covers the finding that a single
+// irrelevant ERC20 Transfer whose token contract fails RPC calls used to abort enrichment
+// of the whole receipt: with filterRelevant applied, only relevant entries are enriched
+// and the receipt is processed successfully.
+func TestUpdateReceiptDetailsIgnoresIrrelevantTokenErrors(t *testing.T) {
+	logger := ipfslog.Logger("wormhole-transfer-verifier-tests").Desugar()
+
+	brokenToken := common.HexToAddress("0x00000000000000000000000000000000000bad70e")
+	newVerifier := func() *TransferVerifier[*mockClient, *mockConnector] {
+		return &TransferVerifier[*mockClient, *mockConnector]{
+			Addresses: &TVAddresses{
+				CoreBridgeAddr:    coreBridgeAddr,
+				TokenBridgeAddr:   tokenBridgeAddr,
+				WrappedNativeAddr: nativeAddrGeth,
+			},
+			chainIds:            &chainIds{evmChainId: 1, wormholeChainId: vaa.ChainIDEthereum},
+			evmConnector:        &mockConnector{},
+			evaluations:         NewEvaluationsLockedMap(),
+			isWrappedCache:      NewLockedMap[string, bool](),
+			chainIdCache:        NewLockedMap[string, vaa.ChainID](),
+			nativeContractCache: NewLockedMap[string, vaa.Address](),
+			decimalsCache:       NewLockedMap[common.Address, uint8](),
+			client: &mockClient{errorOn: map[common.Address]error{
+				brokenToken: errors.New("rpc failure injected by test"),
+			}},
+			logger: *logger,
+		}
+	}
+
+	newReceipt := func() *TransferReceipt {
+		transfers := []*ERC20Transfer{
+			// Relevant and healthy: enriched normally.
+			{TokenAddress: usdcAddrGeth, From: eoaAddrGeth, To: tokenBridgeAddr, Amount: big.NewInt(1)},
+			// Irrelevant (not sent to the bridge), but its RPC calls fail.
+			{TokenAddress: brokenToken, From: eoaAddrGeth, To: eoaAddrGeth, Amount: big.NewInt(1)},
+		}
+		deposits := []*NativeDeposit{}
+		msgs := []*LogMessagePublished{{
+			EventEmitter:    coreBridgeAddr,
+			MsgSender:       tokenBridgeAddr,
+			Sequence:        1,
+			TransferDetails: &TransferDetails{PayloadType: TransferTokens, OriginAddress: usdcAddrVAA, Amount: big.NewInt(1)},
+		}}
+		return &TransferReceipt{Deposits: &deposits, Transfers: &transfers, MessagePublications: &msgs}
+	}
+
+	t.Run("without filtering, the broken irrelevant token aborts enrichment", func(t *testing.T) {
+		err := newVerifier().updateReceiptDetails(newReceipt())
+		require.Error(t, err, "sanity check that the injected RPC failure actually fires")
+	})
+
+	t.Run("with filtering, the receipt is enriched successfully", func(t *testing.T) {
+		tv := newVerifier()
+		receipt := newReceipt()
+		require.NoError(t, tv.filterRelevant(receipt))
+
+		require.NoError(t, tv.updateReceiptDetails(receipt))
+		assert.Len(t, *receipt.Transfers, 1, "the irrelevant transfer should have been dropped before enrichment")
+	})
+}
+
+// TestTransferIsValidKeysCacheByReceiptProvenance covers the evaluation cache keying: the
+// same transaction re-mined in a different block (same tx hash, different block hash) must
+// be reparsed instead of reusing the first verdict, while the same provenance must be
+// served from the cache.
+func TestTransferIsValidKeysCacheByReceiptProvenance(t *testing.T) {
+	logger := ipfslog.Logger("wormhole-transfer-verifier-tests").Desugar()
+
+	newVerifier := func() *TransferVerifier[*mockClient, *mockConnector] {
+		return &TransferVerifier[*mockClient, *mockConnector]{
+			Addresses: &TVAddresses{
+				CoreBridgeAddr:    coreBridgeAddr,
+				TokenBridgeAddr:   tokenBridgeAddr,
+				WrappedNativeAddr: nativeAddrGeth,
+			},
+			chainIds:            &chainIds{evmChainId: 1, wormholeChainId: vaa.ChainIDEthereum},
+			evmConnector:        &mockConnector{},
+			evaluations:         NewEvaluationsLockedMap(),
+			isWrappedCache:      NewLockedMap[string, bool](),
+			chainIdCache:        NewLockedMap[string, vaa.ChainID](),
+			nativeContractCache: NewLockedMap[string, vaa.Address](),
+			decimalsCache:       NewLockedMap[common.Address, uint8](),
+			client:              &mockClient{},
+			logger:              *logger,
+		}
+	}
+
+	txHash := common.HexToHash("0xabc123")
+	// Backed by an ERC20 transfer into the token bridge: solvent.
+	solventReceipt := &types.Receipt{
+		Status:      types.ReceiptStatusSuccessful,
+		TxHash:      txHash,
+		BlockNumber: big.NewInt(10),
+		BlockHash:   common.HexToHash("0xaaa"),
+		Logs:        []*types.Log{transferLog, validLogMessagedPublishedLog},
+	}
+	// Same transaction re-mined one block later, but this execution is not backed by a
+	// deposit: the re-mined receipt must not inherit the solvent verdict.
+	reminedReceipt := &types.Receipt{
+		Status:      types.ReceiptStatusSuccessful,
+		TxHash:      txHash,
+		BlockNumber: big.NewInt(11),
+		BlockHash:   common.HexToHash("0xbbb"),
+		Logs:        []*types.Log{validLogMessagedPublishedLog},
+	}
+
+	t.Run("same provenance is served from the cache", func(t *testing.T) {
+		tv := newVerifier()
+
+		// An empty msgIDStr checks the whole receipt (a testing-only mode).
+		valid, err := tv.TransferIsValid(context.Background(), "", txHash, solventReceipt)
+		require.NoError(t, err)
+		assert.True(t, valid)
+
+		valid, err = tv.TransferIsValid(context.Background(), "", txHash, solventReceipt)
+		require.NoError(t, err)
+		assert.True(t, valid)
+		assert.Equal(t, 1, tv.evaluations.Len(), "the same receipt provenance must produce a single cache entry")
+	})
+
+	t.Run("re-mined transaction is reparsed", func(t *testing.T) {
+		tv := newVerifier()
+
+		valid, err := tv.TransferIsValid(context.Background(), "", txHash, solventReceipt)
+		require.NoError(t, err)
+		assert.True(t, valid)
+
+		valid, err = tv.TransferIsValid(context.Background(), "", txHash, reminedReceipt)
+		require.NoError(t, err)
+		assert.False(t, valid, "a receipt from a different block must not reuse the cached verdict")
+		assert.Equal(t, 2, tv.evaluations.Len(), "each provenance must be cached separately")
+	})
+
+	t.Run("receipt without a block hash is rejected", func(t *testing.T) {
+		tv := newVerifier()
+		noBlockHash := *solventReceipt
+		noBlockHash.BlockHash = common.Hash{}
+
+		_, err := tv.TransferIsValid(context.Background(), "", txHash, &noBlockHash)
+		require.ErrorIs(t, err, ErrReceiptHasNoBlockHash)
+	})
+}
+
+// walgoAddrGeth is the address of a wrapped native ALGO token, i.e. an ERC-20 that wraps
+// Algorand asset ID 0. Its nativeContract() is therefore the zero word.
+var walgoAddrGeth = common.HexToAddress("0x1111111111111111111111111111111111111111")
+
+// algorandNativeClient answers the eth_calls made by the verifier for a wrapped native ALGO
+// token. Algorand's native asset is asset ID 0, so its Wormhole address is the zero word and
+// the wrapped token's nativeContract() returns bytes32(0).
+type algorandNativeClient struct{}
+
+func (c *algorandNativeClient) CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	if len(msg.Data) < 4 {
+		return nil, nil
+	}
+
+	switch common.Bytes2Hex(msg.Data[:4]) {
+	case common.Bytes2Hex(TOKEN_BRIDGE_IS_WRAPPED_ASSET_SIGNATURE):
+		// The calldata is the 4-byte selector followed by the token address.
+		token := common.BytesToAddress(msg.Data[4 : 4+EVM_WORD_LENGTH])
+		if token == walgoAddrGeth {
+			return common.LeftPadBytes([]byte{1}, 32), nil
+		}
+		return common.LeftPadBytes([]byte{0}, 32), nil
+	case common.Bytes2Hex(WRAPPED_ERC20_NATIVE_CONTRACT_SIGNATURE):
+		// nativeContract() == bytes32(0), i.e. Algorand asset ID 0.
+		return common.LeftPadBytes([]byte{}, 32), nil
+	case common.Bytes2Hex(WRAPPED_ERC20_CHAIN_ID_SIGNATURE):
+		// chainId() == Algorand.
+		return common.LeftPadBytes(binary.BigEndian.AppendUint16(nil, uint16(vaa.ChainIDAlgorand)), 32), nil
+	case common.Bytes2Hex(ERC20_DECIMALS_SIGNATURE):
+		// decimals() == 6, matching Algorand's native ALGO.
+		return common.LeftPadBytes([]byte{6}, 32), nil
+	}
+
+	return nil, nil
+}
+
+// walgoTransferLog is an ERC20 Transfer of wrapped ALGO into the token bridge.
+func walgoTransferLog(amount []byte) *types.Log {
+	return &types.Log{
+		Address: walgoAddrGeth,
+		Topics: []common.Hash{
+			common.HexToHash(EVENTHASH_ERC20_TRANSFER),
+			eoaAddrGeth.Hash(),
+			tokenBridgeAddr.Hash(),
+		},
+		Data: amount,
+	}
+}
+
+// algoMessagePublishedLog is a LogMessagePublished for native ALGO (Algorand asset ID 0),
+// which uses the zero word as the origin address.
+func algoMessagePublishedLog(amount *big.Int) *types.Log {
+	const payloadOffset = 160
+	data := receiptData(big.NewInt(1), usdcAddrVAA)
+	data = append(data[:payloadOffset],
+		transferTokensPayload(amount, ZERO_ADDRESS_VAA, vaa.ChainIDAlgorand, vaa.ChainIDAlgorand)...)
+	return &types.Log{
+		Address: coreBridgeAddr,
+		Topics: []common.Hash{
+			common.HexToHash(EVENTHASH_WORMHOLE_LOG_MESSAGE_PUBLISHED),
+			tokenBridgeAddr.Hash(),
+		},
+		Data: data,
+	}
+}
+
+// TestTransferIsValidWrappedAlgo is a regression test for the wrapped native ALGO case.
+// Algorand's native asset is asset ID 0, so its Wormhole address is the zero word. The
+// verifier used to reject that address in nativeContract(), updateReceiptDetails() and
+// validate(), which made any receipt containing a wrapped ALGO transfer unverifiable.
+func TestTransferIsValidWrappedAlgo(t *testing.T) {
+	logger := ipfslog.Logger("wormhole-transfer-verifier-tests").Desugar()
+	newVerifier := func() *TransferVerifier[*algorandNativeClient, *mockConnector] {
+		return &TransferVerifier[*algorandNativeClient, *mockConnector]{
+			Addresses: &TVAddresses{
+				CoreBridgeAddr:    coreBridgeAddr,
+				TokenBridgeAddr:   tokenBridgeAddr,
+				WrappedNativeAddr: nativeAddrGeth,
+			},
+			chainIds:            &chainIds{evmChainId: 1, wormholeChainId: vaa.ChainIDEthereum},
+			evmConnector:        &mockConnector{},
+			evaluations:         NewEvaluationsLockedMap(),
+			isWrappedCache:      NewLockedMap[string, bool](),
+			chainIdCache:        NewLockedMap[string, vaa.ChainID](),
+			nativeContractCache: NewLockedMap[string, vaa.Address](),
+			decimalsCache:       NewLockedMap[common.Address, uint8](),
+			client:              &algorandNativeClient{},
+			logger:              *logger,
+		}
+	}
+
+	txHash := common.HexToHash("0x02")
+	// The mock connector always reports sequence 0.
+	msgID := "2/" + tokenBridgeAddr.String() + "/0"
+	oneUnit := common.LeftPadBytes([]byte{0x01}, 32)
+
+	t.Run("bridge-back of wrapped ALGO is verifiable", func(t *testing.T) {
+		tv := newVerifier()
+		receipt := &types.Receipt{
+			Status:      types.ReceiptStatusSuccessful,
+			TxHash:      txHash,
+			BlockNumber: big.NewInt(10),
+			BlockHash:   common.HexToHash("0xaaa"),
+			Logs: []*types.Log{
+				walgoTransferLog(oneUnit),
+				algoMessagePublishedLog(big.NewInt(1)),
+			},
+		}
+
+		valid, err := tv.TransferIsValid(context.Background(), msgID, txHash, receipt)
+		require.NoError(t, err)
+		assert.True(t, valid)
+	})
+
+	t.Run("an unrelated wrapped ALGO transfer does not block other messages", func(t *testing.T) {
+		tv := newVerifier()
+		receipt := &types.Receipt{
+			Status:      types.ReceiptStatusSuccessful,
+			TxHash:      txHash,
+			BlockNumber: big.NewInt(10),
+			BlockHash:   common.HexToHash("0xaaa"),
+			Logs: []*types.Log{
+				// USDC into the bridge, backing the USDC message below.
+				transferLog,
+				// A wrapped ALGO transfer that is irrelevant to the USDC message.
+				walgoTransferLog(oneUnit),
+				validLogMessagedPublishedLog,
+			},
+		}
+
+		valid, err := tv.TransferIsValid(context.Background(), msgID, txHash, receipt)
+		require.NoError(t, err)
+		assert.True(t, valid)
+	})
+
+	t.Run("an unbacked zero-origin message is still rejected", func(t *testing.T) {
+		tv := newVerifier()
+		receipt := &types.Receipt{
+			Status:      types.ReceiptStatusSuccessful,
+			TxHash:      txHash,
+			BlockNumber: big.NewInt(10),
+			BlockHash:   common.HexToHash("0xaaa"),
+			Logs:        []*types.Log{algoMessagePublishedLog(big.NewInt(1))},
+		}
+
+		valid, err := tv.TransferIsValid(context.Background(), msgID, txHash, receipt)
+		require.NoError(t, err, "a zero origin address must no longer be treated as a malformed log")
+		assert.False(t, valid)
+	})
+}
 
 func TestParseReceiptHappyPath(t *testing.T) {
 	mocks := setup()
@@ -1511,13 +1945,18 @@ func receiptData(payloadAmount *big.Int, tokenAddress vaa.Address) (data []byte)
 	data = append(data, offset...)
 	data = append(data, consistencyLevel...)
 	data = append(data, payloadLength...)
-	data = append(data, transferTokensPayload(payloadAmount, tokenAddress)...)
+	data = append(data, transferTokensPayload(payloadAmount, tokenAddress, vaa.ChainIDEthereum, vaa.ChainIDEthereum)...)
 
 	return data
 }
 
 // Generate the Payload portion of a LogMessagePublished receipt for use in unit tests.
-func transferTokensPayload(payloadAmount *big.Int, tokenAddress vaa.Address) (data []byte) {
+func transferTokensPayload(
+	payloadAmount *big.Int,
+	tokenAddress vaa.Address,
+	tokenChainID vaa.ChainID,
+	toChainID vaa.ChainID,
+) (data []byte) {
 	// tokenTransfer() payload format:
 	//     transfer.payloadID, uint8, size: 1
 	//     amount, uint256, size: 32
@@ -1532,9 +1971,9 @@ func transferTokensPayload(payloadAmount *big.Int, tokenAddress vaa.Address) (da
 	payloadType := []byte{0x01} // transferTokens, not padded
 	amount := common.LeftPadBytes(payloadAmount.Bytes(), 32)
 	tokenAddr := tokenAddress.Bytes()
-	tokenChain := common.LeftPadBytes([]byte{0x02}, 2) // Eth wormhole chain ID, uint16
 	to := common.LeftPadBytes([]byte{0xbe, 0xef, 0xca, 0xfe}, 32)
-	toChain := common.LeftPadBytes([]byte{0x01}, 2) // Eth wormhole chain ID, uint16
+	tokenChain := binary.BigEndian.AppendUint16(nil, uint16(tokenChainID))
+	toChain := binary.BigEndian.AppendUint16(nil, uint16(toChainID))
 	fee := common.LeftPadBytes([]byte{0x00}, 32)
 	data = append(data, payloadType...)
 	data = append(data, amount...)
