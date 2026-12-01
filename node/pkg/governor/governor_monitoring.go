@@ -653,8 +653,8 @@ const (
 	//
 	// All configured chains and their summary fields (including TotalEnqueuedVaas)
 	// are always included; EnqueuedVAA entries are appended round-robin across chains
-	// until adding another entry would exceed this limit.
-	MaxGovernorStatusMessageSize = 256 * 1024
+	// until the next entry would exceed this limit.
+	MaxGovernorStatusMessageSize = 64 * 1024
 
 	// Protobuf field numbers from proto/gossip/v1/gossip.proto used for exact
 	// incremental wire-size accounting while building ChainGovernorStatus.
@@ -685,7 +685,6 @@ type statusChainState struct {
 	emitterSize int
 	chainSize   int
 	nextIdx     int
-	done        bool
 }
 
 func (gov *ChainGovernor) buildStatusPayload(hb *gossipv1.Heartbeat, startTime time.Time, counter int64, addrLen int, maxMessageSize int) *gossipv1.ChainGovernorStatus {
@@ -731,8 +730,6 @@ func (gov *ChainGovernor) buildStatusPayload(hb *gossipv1.Heartbeat, startTime t
 			emitter:     emitter,
 			emitterSize: proto.Size(emitter),
 			chainSize:   proto.Size(chain),
-			nextIdx:     0,
-			done:        len(ce.pending) == 0,
 		})
 	}
 
@@ -743,14 +740,15 @@ func (gov *ChainGovernor) buildStatusPayload(hb *gossipv1.Heartbeat, startTime t
 		Chains:    chains,
 	}
 
-	// Second pass: append EnqueuedVAA entries round-robin across chains until no more
-	// entries fit within maxMessageSize, so one saturated chain cannot starve others.
+	// Second pass: append EnqueuedVAA entries round-robin across chains so one saturated
+	// chain cannot starve others. Stop at the first entry that does not fit within
+	// maxMessageSize; the remaining slack is less than one entry.
 	payloadSize := proto.Size(payload)
 	for {
 		addedAny := false
 		for i := range states {
 			st := &states[i]
-			if st.done {
+			if st.nextIdx >= len(st.entry.pending) {
 				continue
 			}
 
@@ -776,8 +774,7 @@ func (gov *ChainGovernor) buildStatusPayload(hb *gossipv1.Heartbeat, startTime t
 			newPayloadSize := payloadSize + (protowire.SizeBytes(newChainSize) - protowire.SizeBytes(st.chainSize))
 
 			if signedStatusGossipSize(newPayloadSize, addrLen) > maxMessageSize {
-				st.done = true
-				continue
+				return payload
 			}
 
 			st.emitter.EnqueuedVaas = append(st.emitter.EnqueuedVaas, enqueued)
@@ -785,9 +782,6 @@ func (gov *ChainGovernor) buildStatusPayload(hb *gossipv1.Heartbeat, startTime t
 			st.chainSize = newChainSize
 			payloadSize = newPayloadSize
 			st.nextIdx++
-			if st.nextIdx >= len(st.entry.pending) {
-				st.done = true
-			}
 			addedAny = true
 		}
 

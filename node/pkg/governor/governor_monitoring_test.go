@@ -154,7 +154,7 @@ func publishAndDecodeStatus(t *testing.T, gov *ChainGovernor) ([]byte, *gossipv1
 }
 
 func TestSignedStatusGossipSizeMatchesMarshaled(t *testing.T) {
-	// Test boundary sizes where protobuf length varints change width (0, 127->128, 16383->16384, 256 KiB).
+	// Test boundary sizes where protobuf length varints change width (0, 127->128, 16383->16384) and the cap itself.
 	payloadSizes := []int{0, 1, 10, 126, 127, 128, 16_383, 16_384, MaxGovernorStatusMessageSize}
 	sig := make([]byte, ethCrypto.SignatureLength)
 	addr := make([]byte, ethCommon.AddressLength)
@@ -203,7 +203,7 @@ func TestPublishStatusUnderCapIncludesAllEnqueuedVAAs(t *testing.T) {
 func TestPublishStatusEnforcesByteCapAndRoundRobinsAcrossChains(t *testing.T) {
 	const (
 		ethPending  = 200
-		nearPending = 4_000
+		nearPending = 1_000
 		basePending = 10
 	)
 	gov := newStatusTestGovernor(t, []statusChainSpec{
@@ -229,7 +229,7 @@ func TestPublishStatusEnforcesByteCapAndRoundRobinsAcrossChains(t *testing.T) {
 	nearEmitter := status.Chains[1].Emitters[0]
 	assert.Equal(t, uint32(vaa.ChainIDNear), status.Chains[1].ChainId)
 	assert.Equal(t, uint64(nearPending), nearEmitter.TotalEnqueuedVaas)
-	assert.Greater(t, len(nearEmitter.EnqueuedVaas), 2_000)
+	assert.Greater(t, len(nearEmitter.EnqueuedVaas), 400)
 	assert.Less(t, len(nearEmitter.EnqueuedVaas), nearPending)
 	for i, v := range nearEmitter.EnqueuedVaas {
 		assert.Equal(t, uint64(i), v.Sequence) // #nosec G115 -- loop index is non-negative
