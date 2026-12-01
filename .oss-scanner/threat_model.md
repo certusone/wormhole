@@ -6,7 +6,7 @@ This file steers the Anthropic OSS Scanner (https://github.com/anthropics/oss-sc
   matching an entry there is closed as informational, so check it before reporting.
 - `SAFETY_CRITICAL_CODE.md`: the coding standard. Deviations from it are hints about where bugs hide, but a
   style deviation on its own is not a finding.
-- `SECURITY.md`: the security policy, including the bug bounty program (https://bounty.wormhole.foundation/).
+- `SECURITY.md`: the security policy, including the bug bounty program (https://bounty.wormhole.com/).
 - `docs/`: protocol documentation, including the VAA and governance message formats.
 
 ## What this project does and where untrusted input enters
