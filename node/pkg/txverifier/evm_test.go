@@ -13,6 +13,7 @@ package txverifier
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -493,7 +494,7 @@ func (c *algorandNativeClient) CallContract(ctx context.Context, msg ethereum.Ca
 		return common.LeftPadBytes([]byte{}, 32), nil
 	case common.Bytes2Hex(WRAPPED_ERC20_CHAIN_ID_SIGNATURE):
 		// chainId() == Algorand.
-		return common.LeftPadBytes([]byte{uint8(vaa.ChainIDAlgorand)}, 32), nil
+		return common.LeftPadBytes(binary.BigEndian.AppendUint16(nil, uint16(vaa.ChainIDAlgorand)), 32), nil
 	case common.Bytes2Hex(ERC20_DECIMALS_SIGNATURE):
 		// decimals() == 6, matching Algorand's native ALGO.
 		return common.LeftPadBytes([]byte{6}, 32), nil
@@ -1971,8 +1972,8 @@ func transferTokensPayload(
 	amount := common.LeftPadBytes(payloadAmount.Bytes(), 32)
 	tokenAddr := tokenAddress.Bytes()
 	to := common.LeftPadBytes([]byte{0xbe, 0xef, 0xca, 0xfe}, 32)
-	tokenChain := common.LeftPadBytes([]byte{uint8(tokenChainID)}, 2)
-	toChain := common.LeftPadBytes([]byte{uint8(toChainID)}, 2)
+	tokenChain := binary.BigEndian.AppendUint16(nil, uint16(tokenChainID))
+	toChain := binary.BigEndian.AppendUint16(nil, uint16(toChainID))
 	fee := common.LeftPadBytes([]byte{0x00}, 32)
 	data = append(data, payloadType...)
 	data = append(data, amount...)
